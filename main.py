@@ -1,77 +1,128 @@
-"""News-image entry: copy the bundled poster to the output directory.
+"""News-image entry for 6 December 2026: write the bundled poster to /output.
 
-Deterministic: the same bytes every run. Standard library only.
-Local run: MAKEFUN_OUTPUT_DIR=out python3 main.py
+The poster is a 1024x1024 PNG — six world-news panels for Sunday 6 December
+2026 (Fort Hood execution, Saudi-Houthi escalation, Ukraine/Kaniv strikes,
+Bitcoin's crash, the Gambia vote count, China's satellite weapon test) plus
+an ALSO TODAY footer — bundled in this repository as entry.png. This program
+copies it to the output directory and verifies the copy byte for byte.
 
-Poster: 1024x1024, 6 panels summing up Sunday 6 December 2026 world news
-(Fort Hood execution, Saudi-Houthi escalation, Ukraine/Kaniv strikes,
-Bitcoin crash, Gambia vote count, China satellite weapon test) plus an
-ALSO TODAY footer with a Sources line. Template v2 from the 5 Dec edition:
-footer 88 px, gutters 10 px, 2 px navy panel outlines.
+Standard library only. No network, no randomness, no clock reads: two runs
+produce identical bytes.
+
+Usage:
+    MAKEFUN_OUTPUT_DIR=out python3 main.py [--output-dir DIR]
 """
+import argparse
 import hashlib
 import os
 import shutil
 import struct
+import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-SRC = os.path.join(HERE, "entry.png")
-DST = os.path.join(OUT, "entry.png")
-MAX_BYTES = 1048576
-MAX_DIM = 1024
-
-
-def _sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+MAX_BYTES = 1_048_576
+SIDE = 1024
+CHUNK = 1 << 16
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8"
 
 
-def _dimensions(path):
-    """Return (width, height) for a PNG or JPEG file, from its header bytes."""
-    with open(path, "rb") as f:
-        head = f.read(33)
-    if head[:8] == b"\x89PNG\r\n\x1a\n":
-        w, h = struct.unpack(">II", head[16:24])
-        return w, h
-    if head[:2] == b"\xff\xd8":
-        # Walk JPEG segments to the first SOF marker for dimensions.
-        with open(path, "rb") as f:
-            data = f.read()
-        i = 2
-        while i < len(data) - 9:
-            if data[i] != 0xFF:
-                i += 1
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(CHUNK)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _probe_dimensions(path):
+    """Return (width, height) of a PNG or JPEG file, read from its header."""
+    with open(path, "rb") as handle:
+        head = handle.read(1 << 16)
+    if head[:8] == PNG_MAGIC:
+        width, height = struct.unpack(">II", head[16:24])
+        return width, height
+    if head[:2] == JPEG_MAGIC:
+        pos = 2
+        while pos + 9 < len(head):
+            if head[pos] != 0xFF:
+                pos += 1
                 continue
-            marker = data[i + 1]
+            marker = head[pos + 1]
             if marker in (0xC0, 0xC1, 0xC2):
-                h, w = struct.unpack(">HH", data[i + 5:i + 9])
-                return w, h
+                height, width = struct.unpack(">HH", head[pos + 5:pos + 9])
+                return width, height
             if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                i += 2
+                pos += 2
                 continue
-            seg_len = struct.unpack(">H", data[i + 2:i + 4])[0]
-            i += 2 + seg_len
-    raise SystemExit("entry.png is neither PNG nor JPEG")
+            segment = struct.unpack(">H", head[pos + 2:pos + 4])[0]
+            pos += 2 + segment
+    return None
 
 
-os.makedirs(OUT, exist_ok=True)
-if not os.path.isfile(SRC):
-    raise SystemExit(f"bundled poster missing: {SRC}")
-if os.path.getsize(SRC) == 0:
-    raise SystemExit("bundled poster is empty")
-if os.path.abspath(SRC) == os.path.abspath(DST):
-    raise SystemExit("output directory must differ from the repo root")
-shutil.copyfile(SRC, DST)
-if _sha256(SRC) != _sha256(DST):
-    raise SystemExit("entry.png copy failed integrity check")
-size = os.path.getsize(DST)
-if size > MAX_BYTES:
-    raise SystemExit(f"entry.png is {size} bytes, over the 1 MiB limit")
-w, h = _dimensions(DST)
-if w != MAX_DIM or h != MAX_DIM:
-    raise SystemExit(f"entry.png is {w}x{h}, must be exactly 1024x1024")
-print(f"entry.png OK: {w}x{h}, {size} bytes, sha256 {_sha256(DST)[:16]}...")
+def _fail(message):
+    print(f"entry: {message}", file=sys.stderr)
+    return 2
+
+
+def _check_bundled(path):
+    """Validate the bundled poster; return (size, sha256) or an error string."""
+    if not os.path.isfile(path):
+        return None, f"bundled poster missing: {path}"
+    size = os.path.getsize(path)
+    if size == 0:
+        return None, "bundled poster is empty"
+    if size > MAX_BYTES:
+        return None, f"bundled poster is {size} bytes, over the 1 MiB limit"
+    dims = _probe_dimensions(path)
+    if dims is None:
+        return None, "bundled poster is neither PNG nor JPEG"
+    if dims != (SIDE, SIDE):
+        return None, f"bundled poster is {dims[0]}x{dims[1]}, must be 1024x1024"
+    return (size, _sha256_file(path)), None
+
+
+def _copy_verified(src, dst, expected):
+    try:
+        shutil.copyfile(src, dst)
+    except OSError as exc:
+        return f"cannot write {dst}: {exc}"
+    got = (os.path.getsize(dst), _sha256_file(dst))
+    if got != expected:
+        return f"copy failed integrity check: {dst} differs from {src}"
+    return None
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Copy the bundled news poster to the output directory.")
+    parser.add_argument(
+        "--output-dir", default=None,
+        help="output directory (default: $MAKEFUN_OUTPUT_DIR or /output)")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "entry.png")
+    args = _parse_args(argv)
+    out = args.output_dir or os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    dst = os.path.join(out, "entry.png")
+    if os.path.abspath(src) == os.path.abspath(dst):
+        return _fail("output directory must differ from the repo root")
+    checked, error = _check_bundled(src)
+    if error is not None:
+        return _fail(error)
+    os.makedirs(out, exist_ok=True)
+    error = _copy_verified(src, dst, checked)
+    if error is not None:
+        return _fail(error)
+    size, digest = checked
+    print(f"entry.png OK: 1024x1024, {size} bytes, sha256 {digest[:16]}...")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
